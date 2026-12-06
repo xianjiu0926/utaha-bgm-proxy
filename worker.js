@@ -715,7 +715,7 @@ export default {
                     const body = raw.slice(4);
                     for (let i = 0; i < body.length; i++) body[i] ^= KRC_KEY[i % 16];
                     const dsStream = new DecompressionStream('deflate');
-                    const krcText = await new Response(new Blob([body]).stream().pipeThrough(dsStream)).text();
+                    const krcText = (await new Response(new Blob([body]).stream().pipeThrough(dsStream)).text()).replace(/^\uFEFF/, '');
 
                     let transRows = null;
                     const langMatch = krcText.match(/\[language:([^\]]+)\]/);
