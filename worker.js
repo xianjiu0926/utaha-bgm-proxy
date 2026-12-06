@@ -139,7 +139,7 @@ export default {
         if (path === '/netease/lyric') {
           const id = param('id');
           const r = await fetch(
-            `https://music.163.com/api/song/lyric?id=${encodeURIComponent(id)}&lv=1&tv=1`,
+            `https://music.163.com/api/song/lyric?id=${encodeURIComponent(id)}&lv=1&tv=1&yv=1`,
             { headers }
           );
           return textResp(await r.text(), r.status);
@@ -669,6 +669,7 @@ export default {
 
           // 3) KRC 双语歌词解码（提取中文译文 tlyric）
           let tlyric = '';
+          let yrc = '';
           const krcHash = fallbackHash || primaryHash;
           if (krcHash && (playUrl || path === '/kugou/lyric')) {
             try {
@@ -730,6 +731,7 @@ export default {
 
                     const origLines = [];
                     const transLines = [];
+                    const krcWordLines = [];
                     let rowIdx = 0;
                     for (const line of krcText.split(/\r?\n/)) {
                       const m = line.match(/^\[(\d+),(\d+)\](.*)$/);
@@ -737,6 +739,7 @@ export default {
                       const ts = fmtKrcTime(m[1]);
                       const clean = m[3].replace(/<\d+,\d+,\d+>/g, '').trim();
                       origLines.push(`${ts}${clean}`);
+                      if (/<\d+,\d+,\d+>/.test(m[3])) krcWordLines.push(line.trim());
                       if (transRows && rowIdx < transRows.length) {
                         const row = transRows[rowIdx];
                         const tr = (Array.isArray(row) ? row.join('') : String(row || '')).trim();
@@ -744,6 +747,7 @@ export default {
                       }
                       rowIdx++;
                     }
+                    if (krcWordLines.length) yrc = krcWordLines.join('\n');
                     if (origLines.length && transLines.length) {
                       lyric = origLines.join('\n');
                       tlyric = transLines.join('\n');
@@ -761,6 +765,7 @@ export default {
             url: playUrl ? `${url.origin}/stream?ref=kugou&url=${encodeURIComponent(playUrl)}` : '',
             lyric,
             tlyric,
+            yrc,
             cover,
             ...(playUrl ? {} : { debug: lastDebug }),
           });
