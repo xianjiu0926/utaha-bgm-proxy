@@ -540,7 +540,7 @@ export default {
                 const fh = s.FileHash || '';
                 const mainHash = hq || fh;
                 const albumId = s.AlbumID || '';
-                const emix = s.EMixSongID || '';
+                const emix = s.EMixSongID || (s.MixSongID ? `aaid:${s.MixSongID}` : '');
                 return {
                   id: mainHash ? `${mainHash}|${albumId}|${emix}|${fh}` : '',
                   name: stripEm(s.SongName || s.FileName || ''),
@@ -597,7 +597,13 @@ export default {
           let cover = '';
           let lastDebug = null;
 
-          // 1) 主通道：酷狗网页端签名接口 wwwapi.kugou.com/play/songinfo（优先带 encode_album_audio_id）
+          const fetchTimed = (u, opt, ms = 5000) => {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), ms);
+            return fetch(u, { ...opt, signal: ctrl.signal }).finally(() => clearTimeout(t));
+          };
+
+          // 1) 主通道：酷狗网页端签名接口 wwwapi.kugou.com/play/songinfo（5秒超时，防挂死）
           for (const h of hashes) {
             if (!h) continue;
             const pMap = {
@@ -618,35 +624,19 @@ export default {
             }
             if (token) pMap.token = token;
 
-            const r = await fetch(`https://wwwapi.kugou.com/play/songinfo?${signKugouQuery(pMap)}`, { headers });
-            const d = await r.json().catch(() => ({}));
-            const info = d?.data || {};
-            lastDebug = { via: 'songinfo', status: d?.status, err_code: d?.err_code };
-            if (!lyric && info.lyrics) lyric = info.lyrics;
-            if (!cover && info.img) cover = toHttps(info.img);
-            const u0 = info.play_url || info.play_backup_url || '';
-            if (u0) {
-              playUrl = u0;
-              break;
-            }
-          }
-
-          // 2) 备用通道：yy/index.php?r=play/getdata（hash + album_id）
-          if (!playUrl) {
-            for (const h of hashes) {
-              if (!h) continue;
-              const qs = [
-                'r=play/getdata',
-                `hash=${encodeURIComponent(h)}`,
-                albumId ? `album_id=${encodeURIComponent(albumId)}` : '',
-                `dfid=${encodeURIComponent(dfid)}`,
-                `mid=${encodeURIComponent(mid)}`,
-                'platid=4',
-                'appid=1014',
-              ].filter(Boolean).join('&');
-              const r = await fetch(`https://wwwapi.kugou.com/yy/index.php?${qs}`, { headers });
+            try {
+              const r = await fetchTimed(`https://wwwapi.kugou.com/play/songinfo?${signKugouQuery(pMap)}`, { headers }, 5000);
               const d = await r.json().catch(() => ({}));
               const info = d?.data || {};
+              lastDebug = {
+                via: 'songinfo',
+                http: r.status,
+                status: d?.status,
+                err_code: d?.err_code ?? d?.error_code ?? d?.errcode,
+                msg: d?.msg || d?.error || d?.errmsg || '',
+                hasEmix: Boolean(emix || albumAudioId),
+                hasToken: Boolean(token),
+              };
               if (!lyric && info.lyrics) lyric = info.lyrics;
               if (!cover && info.img) cover = toHttps(info.img);
               const u0 = info.play_url || info.play_backup_url || '';
@@ -654,19 +644,24 @@ export default {
                 playUrl = u0;
                 break;
               }
+            } catch (e) {
+              lastDebug = { via: 'songinfo', error: String(e?.message || e) };
             }
           }
 
-          // 3) 兜底：酷狗 H5 getSongInfo
+          // 2) 兜底：酷狗 H5 getSongInfo（免费曲可用，5秒超时）
           if (!playUrl && (fallbackHash || primaryHash)) {
-            const r2 = await fetch(
-              `https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${encodeURIComponent(fallbackHash || primaryHash)}`,
-              { headers: buildHeaders('https://m.kugou.com') }
-            );
-            const d2 = await r2.json().catch(() => ({}));
-            const u2 = d2?.url || d2?.backup_url?.[0] || '';
-            if (u2) playUrl = u2;
-            if (!cover && d2?.imgUrl) cover = toHttps(String(d2.imgUrl).replace('{size}', '400'));
+            try {
+              const r2 = await fetchTimed(
+                `https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${encodeURIComponent(fallbackHash || primaryHash)}`,
+                { headers: buildHeaders('https://m.kugou.com') },
+                5000
+              );
+              const d2 = await r2.json().catch(() => ({}));
+              const u2 = d2?.url || d2?.backup_url?.[0] || '';
+              if (u2) playUrl = u2;
+              if (!cover && d2?.imgUrl) cover = toHttps(String(d2.imgUrl).replace('{size}', '400'));
+            } catch (_) {}
           }
 
           return jsonResp({
