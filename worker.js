@@ -181,7 +181,7 @@ export default {
           let list = rawQqList
             .map(s => {
               const pmid = (s.album && (s.album.pmid || s.album.mid)) || '';
-              const originType = (s.is_original === 1 || s.original === 1) ? 1 : 0;
+              const originType = (s.tag === 11 || s.is_original === 1 || s.original === 1) ? 1 : (s.tag === 10 ? 2 : 0);
               return {
                 id: s.mid || '',
                 name: s.name || s.title || '',
@@ -525,13 +525,15 @@ export default {
               const mainHash = hq || fh;
               const albumId = s.AlbumID || '';
               const emix = s.EMixSongID || '';
-              const originType = (s.IsOriginal === 1 || s.is_original === 1 || /原唱/.test(String(s.TagContent || s.tag_content || ''))) ? 1 : 0;
+              const originType = (s.IsOriginal === 1 || s.is_original === 1 || (s.trans_param && s.trans_param.is_original === 1) || /原唱/.test(String(s.TagContent || s.tag_content || ''))) ? 1 : 0;
+              const isInst = (s.trans_param && s.trans_param.language === '纯音乐') ? 1 : 0;
               return {
                 id: mainHash ? `${mainHash}|${albumId}|${emix}|${fh}` : '',
                 name: stripEm(s.SongName || s.FileName || ''),
                 artist: s.SingerName ? [stripEm(s.SingerName)] : [],
                 cover: s.Image ? toHttps(String(s.Image).replace('{size}', '400')) : '',
                 originType,
+                isInst,
               };
             })
             .filter(x => x.id);
