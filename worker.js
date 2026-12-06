@@ -425,7 +425,7 @@ export default {
       if (path.startsWith('/kugou/')) {
         const headers = buildHeaders('https://www.kugou.com');
         const stripEm = s => String(s || '').replace(/<\/?em>/gi, '').trim();
-        const KG_SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXf4hgot';
+        const KG_SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt';
 
         // 纯 JS MD5（用于酷狗网页端 complexsearch 与 play/songinfo 官方签名）
         const md5Hex = str => {
@@ -625,7 +625,7 @@ export default {
               pMap.hash = h;
               if (albumId) pMap.album_id = albumId;
             }
-            if (token) pMap.token = token;
+            pMap.token = token || '';
 
             try {
               const r = await fetchTimed(`https://wwwapi.kugou.com/play/songinfo?${signKugouQuery(pMap)}`, { headers }, 5000);
