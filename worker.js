@@ -481,8 +481,9 @@ export default {
           const kw = param('keywords') || param('key');
           const limit = String(Number(param('limit') || 12));
           let list = [];
+          const dbg = {};
 
-          // 1) 主搜：酷狗签名版 complexsearch/v2/search/song（稳定返回 EMixSongID + HQFileHash）
+          // 1) 主搜：酷狗签名版 complexsearch/v2/search/song（返回 EMixSongID + HQFileHash）
           const sp = {
             appid: '1014',
             bitrate: '0',
@@ -500,12 +501,15 @@ export default {
             platform: 'WebFilter',
             privilege_filter: '0',
             srcappid: '2919',
-            token,
             userid,
             uuid: mid,
           };
+          if (token) sp.token = token;
           const r1 = await fetch(`https://complexsearch.kugou.com/v2/search/song?${signKugouQuery(sp)}`, { headers });
-          const d1 = await r1.json().catch(() => ({}));
+          const t1 = await r1.text();
+          let d1 = {};
+          try { d1 = JSON.parse(t1); } catch (_) {}
+          dbg.complex = { status: r1.status, err_code: d1?.error_code ?? d1?.err_code, len: d1?.data?.lists?.length || 0 };
           list = (d1?.data?.lists || [])
             .map(s => {
               const hq = s.HQFileHash || '';
@@ -522,14 +526,40 @@ export default {
             })
             .filter(x => x.id);
 
-          // 2) 兜底：mobilecdn v3（附带 album_audio_id）
+          // 2) 备选：songsearch/song_search_v2
           if (!list.length) {
             const r2 = await fetch(
-              `https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(kw)}&page=1&pagesize=${limit}&showtype=1`,
+              `https://songsearch.kugou.com/song_search_v2?keyword=${encodeURIComponent(kw)}&page=1&pagesize=${limit}&userid=0&clientver=&platform=WebFilter&filter=2&iscorrection=1&privilege_filter=0`,
               { headers }
             );
             const d2 = await r2.json().catch(() => ({}));
-            list = (d2?.data?.info || [])
+            dbg.v2 = { status: r2.status, err_code: d2?.error_code, len: d2?.data?.lists?.length || 0 };
+            list = (d2?.data?.lists || [])
+              .map(s => {
+                const hq = s.HQFileHash || '';
+                const fh = s.FileHash || '';
+                const mainHash = hq || fh;
+                const albumId = s.AlbumID || '';
+                const emix = s.EMixSongID || '';
+                return {
+                  id: mainHash ? `${mainHash}|${albumId}|${emix}|${fh}` : '',
+                  name: stripEm(s.SongName || s.FileName || ''),
+                  artist: s.SingerName ? [stripEm(s.SingerName)] : [],
+                  cover: '',
+                };
+              })
+              .filter(x => x.id);
+          }
+
+          // 3) 兜底：mobilecdn v3（附带 album_audio_id）
+          if (!list.length) {
+            const r3 = await fetch(
+              `https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(kw)}&page=1&pagesize=${limit}&showtype=1`,
+              { headers }
+            );
+            const d3 = await r3.json().catch(() => ({}));
+            dbg.mobilecdn = { status: r3.status, err_code: d3?.errcode, len: d3?.data?.info?.length || 0 };
+            list = (d3?.data?.info || [])
               .map(s => {
                 const hq = s['320hash'] || '';
                 const fh = s.hash || '';
@@ -545,7 +575,7 @@ export default {
               .filter(x => x.id);
           }
 
-          return jsonResp({ code: 0, data: list });
+          return jsonResp({ code: 0, data: list, ...(list.length ? {} : { debug: dbg }) });
         }
 
         if (path === '/kugou/url' || path === '/kugou/lyric') {
