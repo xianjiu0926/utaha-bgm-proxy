@@ -475,7 +475,8 @@ export default {
         const mid = midMatch ? midMatch[1] : md5Hex('utaha_kg_mid_default');
         const dfid = dfidMatch ? dfidMatch[1] : '-';
         const userid = uidMatch ? uidMatch[1] : '0';
-        const token = tokMatch ? tokMatch[1] : '';
+        let token = tokMatch ? tokMatch[1] : '';
+        try { token = decodeURIComponent(token); } catch (_) {}
 
         if (path === '/kugou/search') {
           const kw = param('keywords') || param('key');
@@ -606,6 +607,7 @@ export default {
           // 1) 主通道：酷狗网页端签名接口 wwwapi.kugou.com/play/songinfo（5秒超时，防挂死）
           for (const h of hashes) {
             if (!h) continue;
+            const encId = emix || (albumAudioId && /^\d+$/.test(albumAudioId) ? Number(albumAudioId).toString(36) : '');
             const pMap = {
               appid: '1014',
               clienttime: String(Date.now()),
@@ -615,10 +617,11 @@ export default {
               platid: '4',
               srcappid: '2919',
               userid,
+              uuid: mid,
             };
-            if (emix) pMap.encode_album_audio_id = emix;
-            else if (albumAudioId) pMap.album_audio_id = albumAudioId;
-            else {
+            if (encId) {
+              pMap.encode_album_audio_id = encId;
+            } else {
               pMap.hash = h;
               if (albumId) pMap.album_id = albumId;
             }
