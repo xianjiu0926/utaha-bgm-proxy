@@ -211,39 +211,86 @@ export default {
         if (path === '/qq/url') {
           const mid = param('id');
           const quality = (param('type') || '320').toLowerCase();
-          const tryFiles =
-            quality === 'flac'
-              ? [`F000${mid}.flac`, `M800${mid}.mp3`, `M500${mid}.mp3`, '']
-              : quality === '320'
-                ? [`M800${mid}.mp3`, `M500${mid}.mp3`, '']
-                : [`M500${mid}.mp3`, ''];
+
+          // 1) 单次合并请求：同时获取真实 media_mid（解决 songmid != media_mid 导致 CDN 404）以及官方默认有效 purl
+          const initData = await postMusicu({
+            comm,
+            req_detail: {
+              module: 'music.pf_song_detail_svr',
+              method: 'get_song_detail_yqq',
+              param: { song_mid: mid, song_type: 0 },
+            },
+            req_default: {
+              module: 'vkey.GetVkeyServer',
+              method: 'CgiGetVkey',
+              param: { guid: '10000', songmid: [mid], songtype: [0], uin, loginflag: 1, platform: '20' },
+            },
+          });
+
+          const fileInfo = initData?.req_detail?.data?.track_info?.file || {};
+          const mediaMid = fileInfo.media_mid || mid;
+
+          const pickSip = vkeyData => {
+            const sips = Array.isArray(vkeyData?.sip) ? vkeyData.sip.filter(s => s && s.startsWith('http')) : [];
+            return (
+              sips.find(s => /isure\.stream\.qqmusic\.qq\.com/i.test(s)) ||
+              sips.find(s => /dl\.stream\.qqmusic\.qq\.com/i.test(s)) ||
+              sips[0] ||
+              'http://isure.stream.qqmusic.qq.com/'
+            );
+          };
+
+          const probeAudioOk = async rawUrl => {
+            try {
+              const pr = await fetch(rawUrl, {
+                headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/', Range: 'bytes=0-1' },
+              });
+              return pr.status === 200 || pr.status === 206;
+            } catch (_) {
+              return false;
+            }
+          };
+
+          const wrapStream = rawAudioUrl => ({
+            code: 0,
+            url: `${url.origin}/stream?ref=qq&url=${encodeURIComponent(rawAudioUrl)}`,
+            rawUrl: rawAudioUrl,
+          });
+
+          // 2) 按期望音质用真实 media_mid 尝试高音质文件，并探活确认不是 404
+          const tryFiles = [];
+          if (quality === 'flac' && (!fileInfo.size_flac || fileInfo.size_flac > 0)) {
+            tryFiles.push(`F000${mediaMid}.flac`);
+          }
+          if ((quality === 'flac' || quality === '320') && (!fileInfo.size_320mp3 || fileInfo.size_320mp3 > 0)) {
+            tryFiles.push(`M800${mediaMid}.mp3`);
+          }
+          tryFiles.push(`M500${mediaMid}.mp3`);
 
           for (const fn of tryFiles) {
-            const reqParam = {
-              guid: '10000',
-              songmid: [mid],
-              songtype: [0],
-              uin,
-              loginflag: 1,
-              platform: '20',
-            };
-            if (fn) reqParam.filename = [fn];
-
             const d = await postMusicu({
               comm,
-              req_0: { module: 'vkey.GetVkeyServer', method: 'CgiGetVkey', param: reqParam },
+              req_0: {
+                module: 'vkey.GetVkeyServer',
+                method: 'CgiGetVkey',
+                param: { guid: '10000', songmid: [mid], songtype: [0], filename: [fn], uin, loginflag: 1, platform: '20' },
+              },
             });
-            const info = d?.req_0?.data?.midurlinfo?.[0];
-            const sips = Array.isArray(d?.req_0?.data?.sip) ? d.req_0.data.sip.filter(s => s && s.startsWith('http')) : [];
-            const sip =
-              sips.find(s => /isure\.stream\.qqmusic\.qq\.com/i.test(s)) ||
-              sips[0] ||
-              'http://ws.stream.qqmusic.qq.com/';
+            const vData = d?.req_0?.data;
+            const info = vData?.midurlinfo?.[0];
             if (info && info.purl) {
-              const rawAudioUrl = sip + info.purl;
-              const proxiedUrl = `${url.origin}/stream?ref=qq&url=${encodeURIComponent(rawAudioUrl)}`;
-              return jsonResp({ code: 0, url: proxiedUrl, rawUrl: rawAudioUrl });
+              const rawAudioUrl = pickSip(vData) + info.purl;
+              if (await probeAudioOk(rawAudioUrl)) {
+                return jsonResp(wrapStream(rawAudioUrl));
+              }
             }
+          }
+
+          // 3) 兜底使用官方不指定 filename 返回的保底 purl（QQ 服务端自动匹配真实文件）
+          const defData = initData?.req_default?.data;
+          const defInfo = defData?.midurlinfo?.[0];
+          if (defInfo && defInfo.purl) {
+            return jsonResp(wrapStream(pickSip(defData) + defInfo.purl));
           }
           return jsonResp({ code: -1, url: '' });
         }
