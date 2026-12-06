@@ -43,6 +43,42 @@ export default {
         });
       }
 
+      // 音频流中转（解决 QQ/酷我/酷狗 CDN 的 HTTP 混合内容、证书与 Referer 防盗链拦截，支持 Range 拖动进度）
+      if (path === '/stream') {
+        const target = param('url');
+        const refMap = {
+          qq: 'https://y.qq.com/',
+          netease: 'https://music.163.com/',
+          kuwo: 'https://www.kuwo.cn/',
+          kugou: 'https://www.kugou.com/',
+        };
+        if (!target) return jsonResp({ error: 'Missing url' }, 400);
+        let parsedTarget;
+        try {
+          parsedTarget = new URL(target);
+        } catch (_) {
+          return jsonResp({ error: 'Invalid url' }, 400);
+        }
+        if (!/(?:qqmusic\.qq\.com|tc\.qq\.com|music\.126\.net|kuwo\.cn|kugou\.com)$/i.test(parsedTarget.hostname)) {
+          return jsonResp({ error: 'Host not allowed' }, 403);
+        }
+        const upstreamHeaders = {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Referer: refMap[param('ref')] || 'https://y.qq.com/',
+        };
+        const range = request.headers.get('Range');
+        if (range) upstreamHeaders.Range = range;
+        const upstream = await fetch(parsedTarget.toString(), { headers: upstreamHeaders });
+        const outHeaders = new Headers(corsHeaders);
+        for (const hk of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
+          const hv = upstream.headers.get(hk);
+          if (hv) outHeaders.set(hk, hv);
+        }
+        if (!outHeaders.has('accept-ranges')) outHeaders.set('accept-ranges', 'bytes');
+        return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+      }
+
       // 读取 Cookie（优先 POST JSON body，兼容 query / header）
       let cookie = param('cookie') || request.headers.get('X-Music-Cookie') || '';
       if (request.method === 'POST') {
@@ -198,11 +234,15 @@ export default {
               req_0: { module: 'vkey.GetVkeyServer', method: 'CgiGetVkey', param: reqParam },
             });
             const info = d?.req_0?.data?.midurlinfo?.[0];
+            const sips = Array.isArray(d?.req_0?.data?.sip) ? d.req_0.data.sip.filter(s => s && s.startsWith('http')) : [];
             const sip =
-              (d?.req_0?.data?.sip || []).find(s => s && s.startsWith('http')) ||
-              'https://ws.stream.qqmusic.qq.com/';
+              sips.find(s => /isure\.stream\.qqmusic\.qq\.com/i.test(s)) ||
+              sips[0] ||
+              'http://ws.stream.qqmusic.qq.com/';
             if (info && info.purl) {
-              return jsonResp({ code: 0, url: toHttps(sip) + info.purl });
+              const rawAudioUrl = sip + info.purl;
+              const proxiedUrl = `${url.origin}/stream?ref=qq&url=${encodeURIComponent(rawAudioUrl)}`;
+              return jsonResp({ code: 0, url: proxiedUrl, rawUrl: rawAudioUrl });
             }
           }
           return jsonResp({ code: -1, url: '' });
@@ -257,7 +297,7 @@ export default {
           );
           const d1 = await r1.json().catch(() => ({}));
           if (d1 && d1.url) {
-            return jsonResp({ code: 0, url: toHttps(d1.url) });
+            return jsonResp({ code: 0, url: `${url.origin}/stream?ref=kuwo&url=${encodeURIComponent(d1.url)}` });
           }
 
           const r2 = await fetch(
@@ -266,7 +306,7 @@ export default {
           );
           const d2 = await r2.json().catch(() => ({}));
           const u2 = d2?.data?.url || '';
-          return jsonResp({ code: u2 ? 0 : -1, url: u2 ? toHttps(u2) : '' });
+          return jsonResp({ code: u2 ? 0 : -1, url: u2 ? `${url.origin}/stream?ref=kuwo&url=${encodeURIComponent(u2)}` : '' });
         }
 
         if (path === '/kuwo/lyric') {
@@ -330,7 +370,7 @@ export default {
           const playUrl = info.play_url || info.play_backup_url || '';
           return jsonResp({
             code: playUrl ? 0 : -1,
-            url: playUrl ? toHttps(playUrl) : '',
+            url: playUrl ? `${url.origin}/stream?ref=kugou&url=${encodeURIComponent(playUrl)}` : '',
             lyric: info.lyrics || '',
             cover: info.img ? toHttps(info.img) : '',
           });
