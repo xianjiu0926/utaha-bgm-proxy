@@ -667,10 +667,100 @@ export default {
             } catch (_) {}
           }
 
+          // 3) KRC 双语歌词解码（提取中文译文 tlyric）
+          let tlyric = '';
+          const krcHash = fallbackHash || primaryHash;
+          if (krcHash && (playUrl || path === '/kugou/lyric')) {
+            try {
+              const KRC_KEY = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105];
+              const b64ToBytes = b64 => {
+                const bin = atob(String(b64 || '').replace(/\s+/g, ''));
+                const u8 = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+                return u8;
+              };
+              const fmtKrcTime = ms => {
+                const t = Math.max(0, Number(ms) || 0);
+                const m = Math.floor(t / 60000);
+                const s = Math.floor((t % 60000) / 1000);
+                const cs = Math.floor((t % 1000) / 10);
+                return `[${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}]`;
+              };
+
+              let cand = null;
+              for (const kh of [...new Set([fallbackHash, primaryHash].filter(Boolean))]) {
+                const rs = await fetchTimed(
+                  `https://lyrics.kugou.com/search?ver=1&man=yes&client=mobi&hash=${encodeURIComponent(kh)}`,
+                  { headers: buildHeaders('https://www.kugou.com') },
+                  3500
+                );
+                const ds = await rs.json().catch(() => ({}));
+                const cands = Array.isArray(ds?.candidates) ? ds.candidates : [];
+                if (cands.length) {
+                  cand = cands.find(c => c?.id && c?.accesskey && Number(c?.krctype) === 1) || cands.find(c => c?.id && c?.accesskey) || null;
+                  if (cand) break;
+                }
+              }
+
+              if (cand) {
+                const rd = await fetchTimed(
+                  `https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(cand.id)}&accesskey=${encodeURIComponent(cand.accesskey)}&fmt=krc&charset=utf8`,
+                  { headers: buildHeaders('https://www.kugou.com') },
+                  3500
+                );
+                const dd = await rd.json().catch(() => ({}));
+                if (dd?.content) {
+                  const raw = b64ToBytes(dd.content);
+                  if (raw.length > 4) {
+                    const body = raw.slice(4);
+                    for (let i = 0; i < body.length; i++) body[i] ^= KRC_KEY[i % 16];
+                    const dsStream = new DecompressionStream('deflate');
+                    const krcText = await new Response(new Blob([body]).stream().pipeThrough(dsStream)).text();
+
+                    let transRows = null;
+                    const langMatch = krcText.match(/\[language:([^\]]+)\]/);
+                    if (langMatch) {
+                      try {
+                        const langJson = JSON.parse(new TextDecoder('utf-8').decode(b64ToBytes(langMatch[1])));
+                        const list = Array.isArray(langJson?.content) ? langJson.content : [];
+                        const zh = list.find(x => x && Number(x.type) === 1 && Array.isArray(x.lyricContent));
+                        if (zh) transRows = zh.lyricContent;
+                      } catch (_) {}
+                    }
+
+                    const origLines = [];
+                    const transLines = [];
+                    let rowIdx = 0;
+                    for (const line of krcText.split(/\r?\n/)) {
+                      const m = line.match(/^\[(\d+),(\d+)\](.*)$/);
+                      if (!m) continue;
+                      const ts = fmtKrcTime(m[1]);
+                      const clean = m[3].replace(/<\d+,\d+,\d+>/g, '').trim();
+                      origLines.push(`${ts}${clean}`);
+                      if (transRows && rowIdx < transRows.length) {
+                        const row = transRows[rowIdx];
+                        const tr = (Array.isArray(row) ? row.join('') : String(row || '')).trim();
+                        if (tr && tr !== '//') transLines.push(`${ts}${tr}`);
+                      }
+                      rowIdx++;
+                    }
+                    if (origLines.length && transLines.length) {
+                      lyric = origLines.join('\n');
+                      tlyric = transLines.join('\n');
+                    } else if (!lyric && origLines.length) {
+                      lyric = origLines.join('\n');
+                    }
+                  }
+                }
+              }
+            } catch (_) {}
+          }
+
           return jsonResp({
             code: playUrl ? 0 : -1,
             url: playUrl ? `${url.origin}/stream?ref=kugou&url=${encodeURIComponent(playUrl)}` : '',
             lyric,
+            tlyric,
             cover,
             ...(playUrl ? {} : { debug: lastDebug }),
           });
