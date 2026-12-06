@@ -297,11 +297,57 @@ export default {
 
         if (path === '/qq/lyric') {
           const mid = param('id');
+          const decodeHtml = s =>
+            String(s || '')
+              .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+              .replace(/&apos;/g, "'")
+              .replace(/&quot;/g, '"')
+              .replace(/&lt;/g, '<')
+              .replace(/&gt;/g, '>')
+              .replace(/&amp;/g, '&');
+          const decodeB64Utf8 = s => {
+            const raw = String(s || '').trim();
+            if (!raw) return '';
+            if (raw.includes('[00:') || raw.includes('&#58;')) return decodeHtml(raw);
+            try {
+              const bin = atob(raw.replace(/\s+/g, ''));
+              const bytes = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+              return decodeHtml(new TextDecoder('utf-8').decode(bytes));
+            } catch (_) {
+              return decodeHtml(raw);
+            }
+          };
+          const cleanTrans = s =>
+            String(s || '')
+              .split(/\r?\n/)
+              .filter(line => !/^(\[\d{1,2}:\d{2}(?:\.\d{1,3})?\])+\s*\/\/\s*$/.test(line.trim()))
+              .join('\n');
+
           const r = await fetch(
-            `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=${encodeURIComponent(mid)}&format=json&nobase64=1`,
+            `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=${encodeURIComponent(mid)}&g_tk=5381&format=json&inCharset=utf8&outCharset=utf-8&nobase64=0`,
             { headers }
           );
-          return textResp(await r.text(), r.status);
+          const d = await r.json().catch(() => ({}));
+          let lyric = decodeB64Utf8(d.lyric);
+          let trans = cleanTrans(decodeB64Utf8(d.trans));
+
+          // 若旧接口未返回译文，走新版 musicu GetPlayLyricInfo 兜底拉取译文
+          if (!trans || !lyric) {
+            const d2 = await postMusicu({
+              comm,
+              req_0: {
+                module: 'music.musichallSong.PlayLyricInfo',
+                method: 'GetPlayLyricInfo',
+                param: { songMID: mid, trans: 1, roma: 0, lrc_t: 0, crypt: 0, trans_t: 0, roma_t: 0 },
+              },
+            });
+            const info2 = d2?.req_0?.data || {};
+            if (!lyric && info2.lyric) lyric = decodeB64Utf8(info2.lyric);
+            if (!trans && info2.trans) trans = cleanTrans(decodeB64Utf8(info2.trans));
+          }
+
+          return jsonResp({ code: 0, lyric, trans });
         }
       }
 
