@@ -177,14 +177,17 @@ export default {
             },
           });
 
-          let list = (d1?.req_0?.data?.body?.song?.list || [])
+          const rawQqList = d1?.req_0?.data?.body?.song?.list || [];
+          let list = rawQqList
             .map(s => {
               const pmid = (s.album && (s.album.pmid || s.album.mid)) || '';
+              const originType = (s.is_original === 1 || s.original === 1) ? 1 : 0;
               return {
                 id: s.mid || '',
                 name: s.name || s.title || '',
                 singer: (s.singer || []).map(a => a && a.name).filter(Boolean),
                 cover: pmid ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${pmid}.jpg` : '',
+                originType,
               };
             })
             .filter(x => x.id);
@@ -205,6 +208,9 @@ export default {
               .filter(x => x.id);
           }
 
+          if (param('debug') === '1') {
+            return jsonResp({ code: 0, data: list.slice(0, 5), rawFirst3: rawQqList.slice(0, 3) });
+          }
           return jsonResp({ code: 0, data: list });
         }
 
@@ -511,18 +517,21 @@ export default {
           let d1 = {};
           try { d1 = JSON.parse(t1); } catch (_) {}
           dbg.complex = { status: r1.status, err_code: d1?.error_code ?? d1?.err_code, len: d1?.data?.lists?.length || 0 };
-          list = (d1?.data?.lists || [])
+          const rawKgList = d1?.data?.lists || [];
+          list = rawKgList
             .map(s => {
               const hq = s.HQFileHash || '';
               const fh = s.FileHash || '';
               const mainHash = hq || fh;
               const albumId = s.AlbumID || '';
               const emix = s.EMixSongID || '';
+              const originType = (s.IsOriginal === 1 || s.is_original === 1 || /原唱/.test(String(s.TagContent || s.tag_content || ''))) ? 1 : 0;
               return {
                 id: mainHash ? `${mainHash}|${albumId}|${emix}|${fh}` : '',
                 name: stripEm(s.SongName || s.FileName || ''),
                 artist: s.SingerName ? [stripEm(s.SingerName)] : [],
                 cover: s.Image ? toHttps(String(s.Image).replace('{size}', '400')) : '',
+                originType,
               };
             })
             .filter(x => x.id);
@@ -576,6 +585,9 @@ export default {
               .filter(x => x.id);
           }
 
+          if (param('debug') === '1') {
+            return jsonResp({ code: 0, data: list.slice(0, 5), rawFirst3: rawKgList.slice(0, 3), debug: dbg });
+          }
           return jsonResp({ code: 0, data: list, ...(list.length ? {} : { debug: dbg }) });
         }
 
