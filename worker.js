@@ -424,48 +424,122 @@ export default {
       // ==================== 4. 酷狗音乐 ====================
       if (path.startsWith('/kugou/')) {
         const headers = buildHeaders('https://www.kugou.com');
+        const stripEm = s => String(s || '').replace(/<\/?em>/gi, '').trim();
 
         if (path === '/kugou/search') {
           const kw = param('keywords') || param('key');
           const limit = Number(param('limit') || 12);
-          const r = await fetch(
-            `https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(kw)}&page=1&pagesize=${limit}&showtype=1`,
+          let list = [];
+
+          // 1) 主搜：酷狗网页端 song_search_v2（带 EMixSongID、HQFileHash、AlbumID）
+          const r1 = await fetch(
+            `https://songsearch.kugou.com/song_search_v2?keyword=${encodeURIComponent(kw)}&page=1&pagesize=${limit}&userid=0&clientver=&platform=WebFilter&filter=2&iscorrection=1&privilege_filter=0`,
             { headers }
           );
-          const d = await r.json().catch(() => ({}));
-          const list = (d?.data?.info || [])
+          const d1 = await r1.json().catch(() => ({}));
+          list = (d1?.data?.lists || [])
             .map(s => {
-              const hash = s['320hash'] || s.hash || '';
+              const hq = s.HQFileHash || '';
+              const fh = s.FileHash || '';
+              const mainHash = hq || fh;
+              const albumId = s.AlbumID || '';
+              const emix = s.EMixSongID || '';
               return {
-                id: `${hash}|${s.album_id || ''}`,
-                name: s.songname || s.filename || '',
-                artist: s.singername ? [s.singername] : [],
+                id: mainHash ? `${mainHash}|${albumId}|${emix}|${fh}` : '',
+                name: stripEm(s.SongName || s.FileName || ''),
+                artist: s.SingerName ? [stripEm(s.SingerName)] : [],
                 cover: '',
               };
             })
-            .filter(x => x.id && !x.id.startsWith('|'));
+            .filter(x => x.id);
+
+          // 2) 兜底：mobilecdn v3
+          if (!list.length) {
+            const r2 = await fetch(
+              `https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(kw)}&page=1&pagesize=${limit}&showtype=1`,
+              { headers }
+            );
+            const d2 = await r2.json().catch(() => ({}));
+            list = (d2?.data?.info || [])
+              .map(s => {
+                const hq = s['320hash'] || '';
+                const fh = s.hash || '';
+                const mainHash = hq || fh;
+                return {
+                  id: mainHash ? `${mainHash}|${s.album_id || ''}||${fh}` : '',
+                  name: stripEm(s.songname || s.filename || ''),
+                  artist: s.singername ? [stripEm(s.singername)] : [],
+                  cover: '',
+                };
+              })
+              .filter(x => x.id);
+          }
+
           return jsonResp({ code: 0, data: list });
         }
 
         if (path === '/kugou/url' || path === '/kugou/lyric') {
-          const [hash, albumId] = param('id').split('|');
+          const parts = param('id').split('|');
+          const primaryHash = parts[0] || '';
+          const albumId = parts[1] || '';
+          const emix = parts[2] || '';
+          const fallbackHash = parts[3] || primaryHash;
+
           const midMatch = cookie.match(/(?:^|;\s*)kg_mid=([^;]+)/i);
           const dfidMatch = cookie.match(/(?:^|;\s*)kg_dfid=([^;]+)/i);
           const mid = midMatch ? midMatch[1] : '1234567890abcdef1234567890abcdef';
           const dfid = dfidMatch ? dfidMatch[1] : '-';
 
-          const r = await fetch(
-            `https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=${encodeURIComponent(hash || '')}&album_id=${encodeURIComponent(albumId || '')}&mid=${encodeURIComponent(mid)}&dfid=${encodeURIComponent(dfid)}`,
-            { headers }
-          );
-          const d = await r.json().catch(() => ({}));
-          const info = d?.data || {};
-          const playUrl = info.play_url || info.play_backup_url || '';
+          const hashes = primaryHash && fallbackHash && primaryHash !== fallbackHash
+            ? [primaryHash, fallbackHash]
+            : [primaryHash || fallbackHash];
+
+          let playUrl = '';
+          let lyric = '';
+          let cover = '';
+
+          // 1) 主通道：酷狗网页端 play/getdata（携带完整 Cookie、emix、mid、dfid）
+          for (const h of hashes) {
+            if (!h) continue;
+            const qs = [
+              'r=play/getdata',
+              `hash=${encodeURIComponent(h)}`,
+              `album_id=${encodeURIComponent(albumId)}`,
+              emix ? `encode_album_audio_id=${encodeURIComponent(emix)}` : '',
+              `dfid=${encodeURIComponent(dfid)}`,
+              `mid=${encodeURIComponent(mid)}`,
+              'platid=4',
+              'appid=1014',
+            ].filter(Boolean).join('&');
+            const r = await fetch(`https://wwwapi.kugou.com/yy/index.php?${qs}`, { headers });
+            const d = await r.json().catch(() => ({}));
+            const info = d?.data || {};
+            if (!lyric && info.lyrics) lyric = info.lyrics;
+            if (!cover && info.img) cover = toHttps(info.img);
+            const u0 = info.play_url || info.play_backup_url || '';
+            if (u0) {
+              playUrl = u0;
+              break;
+            }
+          }
+
+          // 2) 兜底：酷狗 H5 getSongInfo
+          if (!playUrl && (fallbackHash || primaryHash)) {
+            const r2 = await fetch(
+              `https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${encodeURIComponent(fallbackHash || primaryHash)}`,
+              { headers: buildHeaders('https://m.kugou.com') }
+            );
+            const d2 = await r2.json().catch(() => ({}));
+            const u2 = d2?.url || d2?.backup_url?.[0] || '';
+            if (u2) playUrl = u2;
+            if (!cover && d2?.imgUrl) cover = toHttps(String(d2.imgUrl).replace('{size}', '400'));
+          }
+
           return jsonResp({
             code: playUrl ? 0 : -1,
             url: playUrl ? `${url.origin}/stream?ref=kugou&url=${encodeURIComponent(playUrl)}` : '',
-            lyric: info.lyrics || '',
-            cover: info.img ? toHttps(info.img) : '',
+            lyric,
+            cover,
           });
         }
       }
