@@ -1,0 +1,345 @@
+/**
+ * 诗羽 / 洛托姆自配音源播放器 · 私人代理（Cloudflare Worker）
+ * 支持平台：网易云音乐 / QQ音乐 / 酷我音乐 / 酷狗音乐
+ * 安全说明：仅转发上述四家官方音乐域名，不会作为开放代理被他人滥用。
+ */
+export default {
+  async fetch(request) {
+    const corsHeaders = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, X-Music-Cookie',
+    };
+
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders });
+    }
+
+    const jsonResp = (obj, status = 200) =>
+      new Response(JSON.stringify(obj), {
+        status,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' },
+      });
+
+    const textResp = (text, status = 200) =>
+      new Response(text, {
+        status,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' },
+      });
+
+    const toHttps = u => String(u || '').trim().replace(/^http:\/\//i, 'https://');
+
+    try {
+      const url = new URL(request.url);
+      const path = url.pathname.replace(/\/+$/, '') || '/';
+      const param = key => url.searchParams.get(key) || '';
+
+      // 健康检查
+      if (path === '/' || path === '/ping') {
+        return jsonResp({
+          ok: true,
+          service: 'utaha-bgm-proxy',
+          platforms: ['netease', 'qq', 'kuwo', 'kugou'],
+        });
+      }
+
+      // 读取 Cookie（优先 POST JSON body，兼容 query / header）
+      let cookie = param('cookie') || request.headers.get('X-Music-Cookie') || '';
+      if (request.method === 'POST') {
+        try {
+          const body = JSON.parse(await request.text());
+          if (body && body.cookie) cookie = String(body.cookie);
+        } catch (_) {}
+      }
+
+      const UA =
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+      const buildHeaders = (origin, extra = {}) => {
+        const h = {
+          'User-Agent': UA,
+          Referer: `${origin}/`,
+          Origin: origin,
+          'X-Real-IP': '211.161.244.70',
+          'X-Forwarded-For': '211.161.244.70',
+          ...extra,
+        };
+        if (cookie) h.Cookie = cookie;
+        return h;
+      };
+
+      // ==================== 1. 网易云音乐 ====================
+      if (path.startsWith('/netease/') || path === '/song-url') {
+        const headers = buildHeaders('https://music.163.com');
+
+        if (path === '/netease/search') {
+          const kw = param('keywords') || param('s');
+          const limit = param('limit') || '12';
+          const r1 = await fetch(
+            `https://music.163.com/api/cloudsearch/pc?s=${encodeURIComponent(kw)}&type=1&limit=${encodeURIComponent(limit)}`,
+            { headers }
+          );
+          const t1 = await r1.text();
+          if (r1.ok && t1.includes('"songs"')) {
+            return textResp(t1, 200);
+          }
+          const r2 = await fetch(
+            `https://music.163.com/api/search/get/web?s=${encodeURIComponent(kw)}&type=1&limit=${encodeURIComponent(limit)}`,
+            { headers }
+          );
+          return textResp(await r2.text(), r2.status);
+        }
+
+        if (path === '/netease/url' || path === '/song-url') {
+          const id = param('id');
+          const br = param('br') || '320000';
+          const r = await fetch(
+            `https://music.163.com/api/song/enhance/player/url?ids=[${encodeURIComponent(id)}]&br=${encodeURIComponent(br)}`,
+            { headers }
+          );
+          return textResp(await r.text(), r.status);
+        }
+
+        if (path === '/netease/lyric') {
+          const id = param('id');
+          const r = await fetch(
+            `https://music.163.com/api/song/lyric?id=${encodeURIComponent(id)}&lv=1&tv=1`,
+            { headers }
+          );
+          return textResp(await r.text(), r.status);
+        }
+      }
+
+      // ==================== 2. QQ 音乐 ====================
+      if (path.startsWith('/qq/')) {
+        const headers = buildHeaders('https://y.qq.com', {
+          'Content-Type': 'application/json; charset=utf-8',
+        });
+        const uinMatch = cookie.match(/(?:^|;\s*)(?:uin|p_uin|wxuin)=o?(\d+)/i);
+        const uin = (uinMatch ? uinMatch[1].replace(/^0+/, '') : '') || '0';
+        const comm = { ct: 24, cv: 0, uin: Number(uin) || 0 };
+
+        const postMusicu = async payload => {
+          const resp = await fetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+          });
+          return resp.json().catch(() => ({}));
+        };
+
+        if (path === '/qq/search') {
+          const kw = param('keywords') || param('key');
+          const limit = Number(param('limit') || 12);
+
+          const d1 = await postMusicu({
+            comm,
+            req_0: {
+              module: 'music.search.SearchCgiService',
+              method: 'DoSearchForQQMusicDesktop',
+              param: { query: kw, page_num: 1, num_per_page: limit, search_type: 0 },
+            },
+          });
+
+          let list = (d1?.req_0?.data?.body?.song?.list || [])
+            .map(s => {
+              const pmid = (s.album && (s.album.pmid || s.album.mid)) || '';
+              return {
+                id: s.mid || '',
+                name: s.name || s.title || '',
+                singer: (s.singer || []).map(a => a && a.name).filter(Boolean),
+                cover: pmid ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${pmid}.jpg` : '',
+              };
+            })
+            .filter(x => x.id);
+
+          if (!list.length) {
+            const r2 = await fetch(
+              `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=${encodeURIComponent(kw)}&format=json&p=1&n=${limit}&cr=1`,
+              { headers }
+            );
+            const d2 = await r2.json().catch(() => ({}));
+            list = (d2?.data?.song?.list || [])
+              .map(s => ({
+                id: s.songmid || s.mid || '',
+                name: s.songname || s.name || '',
+                singer: (s.singer || []).map(a => a && a.name).filter(Boolean),
+                cover: s.albummid ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${s.albummid}.jpg` : '',
+              }))
+              .filter(x => x.id);
+          }
+
+          return jsonResp({ code: 0, data: list });
+        }
+
+        if (path === '/qq/url') {
+          const mid = param('id');
+          const quality = (param('type') || '320').toLowerCase();
+          const tryFiles =
+            quality === 'flac'
+              ? [`F000${mid}.flac`, `M800${mid}.mp3`, `M500${mid}.mp3`, '']
+              : quality === '320'
+                ? [`M800${mid}.mp3`, `M500${mid}.mp3`, '']
+                : [`M500${mid}.mp3`, ''];
+
+          for (const fn of tryFiles) {
+            const reqParam = {
+              guid: '10000',
+              songmid: [mid],
+              songtype: [0],
+              uin,
+              loginflag: 1,
+              platform: '20',
+            };
+            if (fn) reqParam.filename = [fn];
+
+            const d = await postMusicu({
+              comm,
+              req_0: { module: 'vkey.GetVkeyServer', method: 'CgiGetVkey', param: reqParam },
+            });
+            const info = d?.req_0?.data?.midurlinfo?.[0];
+            const sip =
+              (d?.req_0?.data?.sip || []).find(s => s && s.startsWith('http')) ||
+              'https://ws.stream.qqmusic.qq.com/';
+            if (info && info.purl) {
+              return jsonResp({ code: 0, url: toHttps(sip) + info.purl });
+            }
+          }
+          return jsonResp({ code: -1, url: '' });
+        }
+
+        if (path === '/qq/lyric') {
+          const mid = param('id');
+          const r = await fetch(
+            `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=${encodeURIComponent(mid)}&format=json&nobase64=1`,
+            { headers }
+          );
+          return textResp(await r.text(), r.status);
+        }
+      }
+
+      // ==================== 3. 酷我音乐 ====================
+      if (path.startsWith('/kuwo/')) {
+        const headers = buildHeaders('https://www.kuwo.cn');
+
+        if (path === '/kuwo/search') {
+          const kw = param('keywords') || param('key');
+          const limit = Number(param('limit') || 12);
+          const r = await fetch(
+            `https://search.kuwo.cn/r.s?client=kt&all=${encodeURIComponent(kw)}&pn=0&rn=${limit}&uid=0&ver=kwplayer_ar_9.9.9.9&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1`,
+            { headers }
+          );
+          const d = await r.json().catch(() => ({}));
+          const list = (d?.abslist || [])
+            .map(s => {
+              const rid = String(s.MUSICRID || s.DC_TARGETID || '').replace(/^MUSIC_/i, '');
+              const cover =
+                s.hts_MVPIC ||
+                (s.web_albumpic_short ? `https://img2.kuwo.cn/star/albumcover/${s.web_albumpic_short}` : '');
+              return {
+                id: rid,
+                name: s.NAME || s.SONGNAME || '',
+                artist: s.ARTIST ? [s.ARTIST] : [],
+                cover,
+              };
+            })
+            .filter(x => x.id);
+          return jsonResp({ code: 0, data: list });
+        }
+
+        if (path === '/kuwo/url') {
+          const rid = param('id').replace(/^MUSIC_/i, '');
+          const br = param('br') || '320kmp3';
+
+          const r1 = await fetch(
+            `https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=${encodeURIComponent(rid)}&format=mp3&br=${encodeURIComponent(br)}`,
+            { headers }
+          );
+          const d1 = await r1.json().catch(() => ({}));
+          if (d1 && d1.url) {
+            return jsonResp({ code: 0, url: toHttps(d1.url) });
+          }
+
+          const r2 = await fetch(
+            `https://www.kuwo.cn/api/v1/www/music/playUrl?mid=${encodeURIComponent(rid)}&type=music&httpsStatus=1&br=${encodeURIComponent(br)}`,
+            { headers }
+          );
+          const d2 = await r2.json().catch(() => ({}));
+          const u2 = d2?.data?.url || '';
+          return jsonResp({ code: u2 ? 0 : -1, url: u2 ? toHttps(u2) : '' });
+        }
+
+        if (path === '/kuwo/lyric') {
+          const rid = param('id').replace(/^MUSIC_/i, '');
+          const r = await fetch(
+            `https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${encodeURIComponent(rid)}&httpsStatus=1`,
+            { headers }
+          );
+          const d = await r.json().catch(() => ({}));
+          const lyric = (d?.data?.lrclist || [])
+            .map(x => {
+              const t = Number(x.time || 0);
+              const mm = String(Math.floor(t / 60)).padStart(2, '0');
+              const ss = (t % 60).toFixed(2).padStart(5, '0');
+              return `[${mm}:${ss}]${x.lineLyric || ''}`;
+            })
+            .join('\n');
+          return jsonResp({ code: 0, lyric });
+        }
+      }
+
+      // ==================== 4. 酷狗音乐 ====================
+      if (path.startsWith('/kugou/')) {
+        const headers = buildHeaders('https://www.kugou.com');
+
+        if (path === '/kugou/search') {
+          const kw = param('keywords') || param('key');
+          const limit = Number(param('limit') || 12);
+          const r = await fetch(
+            `https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(kw)}&page=1&pagesize=${limit}&showtype=1`,
+            { headers }
+          );
+          const d = await r.json().catch(() => ({}));
+          const list = (d?.data?.info || [])
+            .map(s => {
+              const hash = s['320hash'] || s.hash || '';
+              return {
+                id: `${hash}|${s.album_id || ''}`,
+                name: s.songname || s.filename || '',
+                artist: s.singername ? [s.singername] : [],
+                cover: '',
+              };
+            })
+            .filter(x => x.id && !x.id.startsWith('|'));
+          return jsonResp({ code: 0, data: list });
+        }
+
+        if (path === '/kugou/url' || path === '/kugou/lyric') {
+          const [hash, albumId] = param('id').split('|');
+          const midMatch = cookie.match(/(?:^|;\s*)kg_mid=([^;]+)/i);
+          const dfidMatch = cookie.match(/(?:^|;\s*)kg_dfid=([^;]+)/i);
+          const mid = midMatch ? midMatch[1] : '1234567890abcdef1234567890abcdef';
+          const dfid = dfidMatch ? dfidMatch[1] : '-';
+
+          const r = await fetch(
+            `https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=${encodeURIComponent(hash || '')}&album_id=${encodeURIComponent(albumId || '')}&mid=${encodeURIComponent(mid)}&dfid=${encodeURIComponent(dfid)}`,
+            { headers }
+          );
+          const d = await r.json().catch(() => ({}));
+          const info = d?.data || {};
+          const playUrl = info.play_url || info.play_backup_url || '';
+          return jsonResp({
+            code: playUrl ? 0 : -1,
+            url: playUrl ? toHttps(playUrl) : '',
+            lyric: info.lyrics || '',
+            cover: info.img ? toHttps(info.img) : '',
+          });
+        }
+      }
+
+      return jsonResp({ error: 'Not Found' }, 404);
+    } catch (err) {
+      return jsonResp({ ok: false, error: String((err && err.message) || err) }, 500);
+    }
+  },
+};
