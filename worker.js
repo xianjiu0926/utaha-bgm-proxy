@@ -425,17 +425,86 @@ export default {
       if (path.startsWith('/kugou/')) {
         const headers = buildHeaders('https://www.kugou.com');
         const stripEm = s => String(s || '').replace(/<\/?em>/gi, '').trim();
+        const KG_SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXf4hgot';
+
+        // 纯 JS MD5（用于酷狗网页端 complexsearch 与 play/songinfo 官方签名）
+        const md5Hex = str => {
+          const bytes = new TextEncoder().encode(str);
+          const n = bytes.length;
+          const words = new Int32Array((((n + 8) >> 6) + 1) * 16);
+          for (let i = 0; i < n; i++) words[i >> 2] |= bytes[i] << ((i % 4) * 8);
+          words[n >> 2] |= 0x80 << ((n % 4) * 8);
+          words[words.length - 2] = n * 8;
+          let a = 0x67452301, b = 0xefcdab89, c = 0x98badcfe, d = 0x10325476;
+          const s = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+          const K = new Int32Array(64);
+          for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) | 0;
+          for (let i = 0; i < words.length; i += 16) {
+            let A = a, B = b, C = c, D = d;
+            for (let j = 0; j < 64; j++) {
+              let f, g;
+              if (j < 16) { f = (B & C) | (~B & D); g = j; }
+              else if (j < 32) { f = (D & B) | (~D & C); g = (5 * j + 1) % 16; }
+              else if (j < 48) { f = B ^ C ^ D; g = (3 * j + 5) % 16; }
+              else { f = C ^ (B | ~D); g = (7 * j) % 16; }
+              const tmp = D;
+              D = C; C = B;
+              const sum = (A + f + K[j] + words[i + g]) | 0;
+              B = (B + ((sum << s[j]) | (sum >>> (32 - s[j])))) | 0;
+              A = tmp;
+            }
+            a = (a + A) | 0; b = (b + B) | 0; c = (c + C) | 0; d = (d + D) | 0;
+          }
+          return [a, b, c, d].map(v => {
+            let h = '';
+            for (let i = 0; i < 4; i++) h += ((v >>> (i * 8)) & 0xff).toString(16).padStart(2, '0');
+            return h;
+          }).join('');
+        };
+
+        const signKugouQuery = pMap => {
+          const sorted = Object.keys(pMap).sort();
+          const sig = md5Hex(KG_SALT + sorted.map(k => `${k}=${pMap[k]}`).join('') + KG_SALT);
+          return [...sorted.map(k => `${k}=${encodeURIComponent(pMap[k])}`), `signature=${sig}`].join('&');
+        };
+
+        const midMatch = cookie.match(/(?:^|;\s*)kg_mid=([^;]+)/i);
+        const dfidMatch = cookie.match(/(?:^|;\s*)kg_dfid=([^;]+)/i);
+        const uidMatch = cookie.match(/(?:KugooID|userid)=(\d+)/i);
+        const tokMatch = cookie.match(/(?:^|[;&\s])t=([^;&\s]+)/i);
+        const mid = midMatch ? midMatch[1] : md5Hex('utaha_kg_mid_default');
+        const dfid = dfidMatch ? dfidMatch[1] : '-';
+        const userid = uidMatch ? uidMatch[1] : '0';
+        const token = tokMatch ? tokMatch[1] : '';
 
         if (path === '/kugou/search') {
           const kw = param('keywords') || param('key');
-          const limit = Number(param('limit') || 12);
+          const limit = String(Number(param('limit') || 12));
           let list = [];
 
-          // 1) 主搜：酷狗网页端 song_search_v2（带 EMixSongID、HQFileHash、AlbumID）
-          const r1 = await fetch(
-            `https://songsearch.kugou.com/song_search_v2?keyword=${encodeURIComponent(kw)}&page=1&pagesize=${limit}&userid=0&clientver=&platform=WebFilter&filter=2&iscorrection=1&privilege_filter=0`,
-            { headers }
-          );
+          // 1) 主搜：酷狗签名版 complexsearch/v2/search/song（稳定返回 EMixSongID + HQFileHash）
+          const sp = {
+            appid: '1014',
+            bitrate: '0',
+            clienttime: String(Date.now()),
+            clientver: '1000',
+            dfid,
+            filter: '10',
+            inputtype: '0',
+            iscorrection: '1',
+            isfuzzy: '0',
+            keyword: kw,
+            mid,
+            page: '1',
+            pagesize: limit,
+            platform: 'WebFilter',
+            privilege_filter: '0',
+            srcappid: '2919',
+            token,
+            userid,
+            uuid: mid,
+          };
+          const r1 = await fetch(`https://complexsearch.kugou.com/v2/search/song?${signKugouQuery(sp)}`, { headers });
           const d1 = await r1.json().catch(() => ({}));
           list = (d1?.data?.lists || [])
             .map(s => {
@@ -448,12 +517,12 @@ export default {
                 id: mainHash ? `${mainHash}|${albumId}|${emix}|${fh}` : '',
                 name: stripEm(s.SongName || s.FileName || ''),
                 artist: s.SingerName ? [stripEm(s.SingerName)] : [],
-                cover: '',
+                cover: s.Image ? toHttps(String(s.Image).replace('{size}', '400')) : '',
               };
             })
             .filter(x => x.id);
 
-          // 2) 兜底：mobilecdn v3
+          // 2) 兜底：mobilecdn v3（附带 album_audio_id）
           if (!list.length) {
             const r2 = await fetch(
               `https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(kw)}&page=1&pagesize=${limit}&showtype=1`,
@@ -465,8 +534,9 @@ export default {
                 const hq = s['320hash'] || '';
                 const fh = s.hash || '';
                 const mainHash = hq || fh;
+                const aaid = s.album_audio_id ? `aaid:${s.album_audio_id}` : '';
                 return {
-                  id: mainHash ? `${mainHash}|${s.album_id || ''}||${fh}` : '',
+                  id: mainHash ? `${mainHash}|${s.album_id || ''}|${aaid}|${fh}` : '',
                   name: stripEm(s.songname || s.filename || ''),
                   artist: s.singername ? [stripEm(s.singername)] : [],
                   cover: '',
@@ -479,55 +549,14 @@ export default {
         }
 
         if (path === '/kugou/url' || path === '/kugou/lyric') {
-          // 纯 JS MD5（用于酷狗网页端 play/songinfo 官方参数签名）
-          const md5Hex = str => {
-            const bytes = new TextEncoder().encode(str);
-            const n = bytes.length;
-            const words = new Int32Array((((n + 8) >> 6) + 1) * 16);
-            for (let i = 0; i < n; i++) words[i >> 2] |= bytes[i] << ((i % 4) * 8);
-            words[n >> 2] |= 0x80 << ((n % 4) * 8);
-            words[words.length - 2] = n * 8;
-            let a = 0x67452301, b = 0xefcdab89, c = 0x98badcfe, d = 0x10325476;
-            const s = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
-            const K = new Int32Array(64);
-            for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) | 0;
-            for (let i = 0; i < words.length; i += 16) {
-              let A = a, B = b, C = c, D = d;
-              for (let j = 0; j < 64; j++) {
-                let f, g;
-                if (j < 16) { f = (B & C) | (~B & D); g = j; }
-                else if (j < 32) { f = (D & B) | (~D & C); g = (5 * j + 1) % 16; }
-                else if (j < 48) { f = B ^ C ^ D; g = (3 * j + 5) % 16; }
-                else { f = C ^ (B | ~D); g = (7 * j) % 16; }
-                const tmp = D;
-                D = C; C = B;
-                const sum = (A + f + K[j] + words[i + g]) | 0;
-                B = (B + ((sum << s[j]) | (sum >>> (32 - s[j])))) | 0;
-                A = tmp;
-              }
-              a = (a + A) | 0; b = (b + B) | 0; c = (c + C) | 0; d = (d + D) | 0;
-            }
-            return [a, b, c, d].map(v => {
-              let h = '';
-              for (let i = 0; i < 4; i++) h += ((v >>> (i * 8)) & 0xff).toString(16).padStart(2, '0');
-              return h;
-            }).join('');
-          };
-
           const parts = param('id').split('|');
           const primaryHash = parts[0] || '';
           const albumId = parts[1] || '';
-          const emix = parts[2] || '';
+          const emixRaw = parts[2] || '';
           const fallbackHash = parts[3] || primaryHash;
-
-          const midMatch = cookie.match(/(?:^|;\s*)kg_mid=([^;]+)/i);
-          const dfidMatch = cookie.match(/(?:^|;\s*)kg_dfid=([^;]+)/i);
-          const uidMatch = cookie.match(/(?:KugooID|userid)=(\d+)/i);
-          const tokMatch = cookie.match(/(?:^|[;&\s])t=([^;&\s]+)/i);
-          const mid = midMatch ? midMatch[1] : md5Hex('utaha_kg_mid_default');
-          const dfid = dfidMatch ? dfidMatch[1] : '-';
-          const userid = uidMatch ? uidMatch[1] : '0';
-          const token = tokMatch ? tokMatch[1] : '';
+          const isAaid = emixRaw.startsWith('aaid:');
+          const albumAudioId = isAaid ? emixRaw.slice(5) : '';
+          const emix = isAaid ? '' : emixRaw;
 
           const hashes = primaryHash && fallbackHash && primaryHash !== fallbackHash
             ? [primaryHash, fallbackHash]
@@ -536,9 +565,9 @@ export default {
           let playUrl = '';
           let lyric = '';
           let cover = '';
+          let lastDebug = null;
 
-          // 1) 主通道：酷狗网页端签名接口 wwwapi.kugou.com/play/songinfo
-          const SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXf4hgot';
+          // 1) 主通道：酷狗网页端签名接口 wwwapi.kugou.com/play/songinfo（优先带 encode_album_audio_id）
           for (const h of hashes) {
             if (!h) continue;
             const pMap = {
@@ -552,20 +581,17 @@ export default {
               userid,
             };
             if (emix) pMap.encode_album_audio_id = emix;
+            else if (albumAudioId) pMap.album_audio_id = albumAudioId;
             else {
               pMap.hash = h;
               if (albumId) pMap.album_id = albumId;
             }
             if (token) pMap.token = token;
 
-            const sortedKeys = Object.keys(pMap).sort();
-            const signStr = SALT + sortedKeys.map(k => `${k}=${pMap[k]}`).join('') + SALT;
-            pMap.signature = md5Hex(signStr);
-
-            const qs = Object.keys(pMap).map(k => `${k}=${encodeURIComponent(pMap[k])}`).join('&');
-            const r = await fetch(`https://wwwapi.kugou.com/play/songinfo?${qs}`, { headers });
+            const r = await fetch(`https://wwwapi.kugou.com/play/songinfo?${signKugouQuery(pMap)}`, { headers });
             const d = await r.json().catch(() => ({}));
             const info = d?.data || {};
+            lastDebug = { via: 'songinfo', status: d?.status, err_code: d?.err_code };
             if (!lyric && info.lyrics) lyric = info.lyrics;
             if (!cover && info.img) cover = toHttps(info.img);
             const u0 = info.play_url || info.play_backup_url || '';
@@ -575,7 +601,33 @@ export default {
             }
           }
 
-          // 2) 兜底：酷狗 H5 getSongInfo
+          // 2) 备用通道：yy/index.php?r=play/getdata（hash + album_id）
+          if (!playUrl) {
+            for (const h of hashes) {
+              if (!h) continue;
+              const qs = [
+                'r=play/getdata',
+                `hash=${encodeURIComponent(h)}`,
+                albumId ? `album_id=${encodeURIComponent(albumId)}` : '',
+                `dfid=${encodeURIComponent(dfid)}`,
+                `mid=${encodeURIComponent(mid)}`,
+                'platid=4',
+                'appid=1014',
+              ].filter(Boolean).join('&');
+              const r = await fetch(`https://wwwapi.kugou.com/yy/index.php?${qs}`, { headers });
+              const d = await r.json().catch(() => ({}));
+              const info = d?.data || {};
+              if (!lyric && info.lyrics) lyric = info.lyrics;
+              if (!cover && info.img) cover = toHttps(info.img);
+              const u0 = info.play_url || info.play_backup_url || '';
+              if (u0) {
+                playUrl = u0;
+                break;
+              }
+            }
+          }
+
+          // 3) 兜底：酷狗 H5 getSongInfo
           if (!playUrl && (fallbackHash || primaryHash)) {
             const r2 = await fetch(
               `https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${encodeURIComponent(fallbackHash || primaryHash)}`,
@@ -592,6 +644,7 @@ export default {
             url: playUrl ? `${url.origin}/stream?ref=kugou&url=${encodeURIComponent(playUrl)}` : '',
             lyric,
             cover,
+            ...(playUrl ? {} : { debug: lastDebug }),
           });
         }
       }
