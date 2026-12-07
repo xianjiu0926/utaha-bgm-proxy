@@ -932,9 +932,10 @@ export default {
             if (encId || hash) {
               const pMap = {
                 appid: '1014', clienttime: String(Date.now()), clientver: '20000',
-                dfid: kugouDfid, mid: kugouMid, platid: '4', srcappid: '2919',
-                token: kugouToken, userid: kugouUserid,
+                dfid, mid, platid: '4', srcappid: '2919',
+                userid, uuid: mid,
               };
+              if (token) pMap.token = token;
               if (encId) pMap.encode_album_audio_id = encId;
               else pMap.hash = hash;
               if (albumId) pMap.album_id = albumId;
