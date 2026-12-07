@@ -2,6 +2,6 @@
   "scriptVersion": "1.0.0",
   "workerVersion": "1.0.0",
   "changelog": "新增进度条副歌小白点、默认跳到副歌开关与自动更新提醒。",
-  "scriptUrl": "https://github.com/xianjiu0926/utaha-bgm-proxy/releases",
+  "scriptUrl": "https://github.com/xianjiu0926/utaha-bgm-proxy",
   "workerGuideUrl": "https://github.com/xianjiu0926/utaha-bgm-proxy"
 }
