@@ -139,10 +139,62 @@ export default {
         if (path === '/netease/lyric') {
           const id = param('id');
           const r = await fetch(
-            `https://music.163.com/api/song/lyric?id=${encodeURIComponent(id)}&lv=1&tv=1&yv=1`,
+            `https://music.163.com/api/song/lyric?id=${encodeURIComponent(id)}&lv=1&tv=1&yv=1&rv=1`,
             { headers }
           );
           return textResp(await r.text(), r.status);
+        }
+
+        if (path === '/netease/probe') {
+          const id = param('id');
+          const safeJson = async u => {
+            try {
+              const r = await fetch(u, { headers });
+              return { status: r.status, data: await r.json().catch(() => null) };
+            } catch (e) {
+              return { status: 0, error: String(e) };
+            }
+          };
+          const [lrcR, detR, chorusR, cmtR, simiR] = await Promise.all([
+            safeJson(`https://music.163.com/api/song/lyric?id=${encodeURIComponent(id)}&lv=1&tv=1&yv=1&rv=1`),
+            safeJson(`https://music.163.com/api/song/detail?ids=[${encodeURIComponent(id)}]`),
+            safeJson(`https://music.163.com/api/song/chorus?ids=[${encodeURIComponent(id)}]`),
+            safeJson(`https://music.163.com/api/v1/resource/comments/R_SO_4_${encodeURIComponent(id)}?limit=3&offset=0`),
+            safeJson(`https://music.163.com/api/v1/discovery/simiSong?id=${encodeURIComponent(id)}`),
+          ]);
+          const lrc = lrcR.data || {};
+          const song = detR.data?.songs?.[0] || {};
+          const hotCmts = (cmtR.data?.hotComments || []).slice(0, 2).map(c => ({
+            user: c?.user?.nickname || '',
+            likes: c?.likedCount || 0,
+            content: String(c?.content || '').slice(0, 80),
+          }));
+          const simi = (simiR.data?.songs || []).slice(0, 3).map(s => `${s.name} - ${(s.artists || []).map(a => a.name).join('/')}`);
+          return jsonResp({
+            platform: 'netease',
+            id,
+            lyrics: {
+              hasLrc: Boolean(lrc?.lrc?.lyric),
+              hasTrans: Boolean(lrc?.tlyric?.lyric),
+              hasYrc: Boolean(lrc?.yrc?.lyric),
+              hasRoma: Boolean(lrc?.romalrc?.lyric),
+              yrcSample: String(lrc?.yrc?.lyric || '').split(/\r?\n/).slice(0, 4),
+              romaSample: String(lrc?.romalrc?.lyric || '').split(/\r?\n/).slice(0, 4),
+            },
+            meta: {
+              name: song.name || '',
+              album: song.album?.name || song.al?.name || '',
+              fee: song.fee,
+              durationMs: song.duration || song.dt || 0,
+              hasH: Boolean(song.hMusic || song.h),
+              hasSQ: Boolean(song.sqMusic || song.sq),
+              hasHR: Boolean(song.hr),
+              cover: song.album?.picUrl || song.al?.picUrl || '',
+            },
+            chorus: chorusR.data?.chorus || chorusR.data || null,
+            hotComments: hotCmts,
+            simiSongs: simi,
+          });
         }
       }
 
@@ -354,6 +406,82 @@ export default {
           }
 
           return jsonResp({ code: 0, lyric, trans });
+        }
+
+        if (path === '/qq/probe') {
+          const mid = param('id');
+          const decodeB64 = s => {
+            const raw = String(s || '').trim();
+            if (!raw) return '';
+            if (raw.includes('[00:') || raw.includes('<QrcInfos>')) return raw;
+            try {
+              const bin = atob(raw.replace(/\s+/g, ''));
+              const bytes = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+              return new TextDecoder('utf-8').decode(bytes);
+            } catch (_) {
+              return raw;
+            }
+          };
+          const [lrcRes, detRes] = await Promise.all([
+            postMusicu({
+              comm,
+              req_0: {
+                module: 'music.musichallSong.PlayLyricInfo',
+                method: 'GetPlayLyricInfo',
+                param: { songMID: mid, trans: 1, roma: 1, qrc: 1, lrc_t: 0, crypt: 0, trans_t: 0, roma_t: 0, qrc_t: 0 },
+              },
+            }),
+            postMusicu({
+              comm,
+              req_0: {
+                module: 'music.pf_song_detail_svr',
+                method: 'get_song_detail_yqq',
+                param: { song_mid: mid, song_type: 0 },
+              },
+            }),
+          ]);
+          const lInfo = lrcRes?.req_0?.data || {};
+          const dInfo = detRes?.req_0?.data || {};
+          const track = dInfo?.track_info || {};
+          const lrcTxt = decodeB64(lInfo.lyric);
+          const transTxt = decodeB64(lInfo.trans);
+          const romaTxt = decodeB64(lInfo.roma);
+          const qrcRaw = String(lInfo.qrc || '');
+          const qrcDecoded = qrcRaw ? decodeB64(qrcRaw) : '';
+          const qrcLooksPlain = qrcDecoded.includes('[') || qrcDecoded.includes('<QrcInfos>');
+          const pmid = track?.album?.pmid || track?.album?.mid || '';
+          let cover800Ok = false;
+          if (pmid) {
+            try {
+              const cr = await fetch(`https://y.gtimg.cn/music/photo_new/T002R800x800M000${pmid}.jpg`, { method: 'HEAD' });
+              cover800Ok = cr.ok;
+            } catch (_) {}
+          }
+          return jsonResp({
+            platform: 'qq',
+            id: mid,
+            lyrics: {
+              hasLrc: Boolean(lrcTxt),
+              hasTrans: Boolean(transTxt),
+              hasRoma: Boolean(romaTxt),
+              romaSample: romaTxt.split(/\r?\n/).slice(0, 4),
+              hasQrcRaw: Boolean(qrcRaw),
+              qrcLen: qrcRaw.length,
+              qrcLooksPlain,
+              qrcSample: (qrcLooksPlain ? qrcDecoded : qrcRaw).slice(0, 220),
+            },
+            meta: {
+              name: track.name || '',
+              album: track?.album?.name || '',
+              pubTime: track.time_public || '',
+              interval: track.interval || 0,
+              payplay: track?.pay?.pay_play ?? track?.pay?.payplay ?? null,
+              sizeFlac: track?.file?.size_flac || 0,
+              size320: track?.file?.size_320mp3 || 0,
+              cover800Ok,
+            },
+          });
         }
       }
 
@@ -783,6 +911,101 @@ export default {
             cover,
             ...(playUrl ? {} : { debug: lastDebug }),
           });
+        }
+
+        if (path === '/kugou/probe') {
+          const rawId = param('id');
+          const parts = rawId.split('|');
+          const hash = (parts[0] || '').trim();
+          const albumId = (parts[1] || '').trim();
+          const emixRaw = (parts[2] || '').trim();
+          const isAaid = emixRaw.startsWith('aaid:');
+          const emix = isAaid ? '' : emixRaw;
+          const albumAudioId = isAaid ? emixRaw.slice(5) : '';
+          const fallbackHash = (parts[3] || '').trim();
+          const krcHash = fallbackHash || hash;
+
+          let songInfoKeys = [];
+          let songMeta = {};
+          try {
+            const encId = emix || (albumAudioId && /^\d+$/.test(albumAudioId) ? Number(albumAudioId).toString(36) : '');
+            if (encId || hash) {
+              const pMap = {
+                appid: '1014', clienttime: String(Date.now()), clientver: '20000',
+                dfid: kugouDfid, mid: kugouMid, platid: '4', srcappid: '2919',
+                token: kugouToken, userid: kugouUserid,
+              };
+              if (encId) pMap.encode_album_audio_id = encId;
+              else pMap.hash = hash;
+              if (albumId) pMap.album_id = albumId;
+              const r = await fetch(`https://wwwapi.kugou.com/play/songinfo?${signKugouQuery(pMap)}`, { headers });
+              const d = await r.json().catch(() => ({}));
+              const info = d?.data || {};
+              songInfoKeys = Object.keys(info);
+              songMeta = {
+                audio_name: info.audio_name || '',
+                album_name: info.album_name || '',
+                bitrate: info.bitrate || 0,
+                filesize: info.filesize || 0,
+                timelength: info.timelength || 0,
+                privilege: info.privilege,
+                is_free_part: info.is_free_part,
+                hasClimax: Boolean(info.climax || info.chorus),
+                climax: info.climax || info.chorus || null,
+                img: info.img || '',
+              };
+            }
+          } catch (_) {}
+
+          let krcInfo = { ok: false };
+          if (krcHash) {
+            try {
+              const sr = await fetch(`https://lyrics.kugou.com/search?ver=1&man=yes&client=mobi&hash=${encodeURIComponent(krcHash)}`, { headers });
+              const sd = await sr.json().catch(() => ({}));
+              const cand = Array.isArray(sd?.candidates) && sd.candidates[0];
+              if (cand && cand.id && cand.accesskey) {
+                const dr = await fetch(`https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(cand.id)}&accesskey=${encodeURIComponent(cand.accesskey)}&fmt=krc&charset=utf8`, { headers });
+                const dd = await dr.json().catch(() => ({}));
+                if (dd?.content) {
+                  const b64ToBytes = b64 => {
+                    const bin = atob(String(b64).replace(/\s+/g, ''));
+                    const arr = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                    return arr;
+                  };
+                  const raw = b64ToBytes(dd.content);
+                  const KRC_KEY = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105];
+                  const body = raw.slice(4);
+                  for (let i = 0; i < body.length; i++) body[i] ^= KRC_KEY[i % 16];
+                  const krcText = (await new Response(new Blob([body]).stream().pipeThrough(new DecompressionStream('deflate'))).text()).replace(/^\uFEFF/, '');
+                  const langMatch = krcText.match(/\[language:([^\]]+)\]/);
+                  const langs = [];
+                  if (langMatch) {
+                    const langJson = JSON.parse(new TextDecoder('utf-8').decode(b64ToBytes(langMatch[1])));
+                    for (const item of (langJson?.content || [])) {
+                      const rows = Array.isArray(item?.lyricContent) ? item.lyricContent : [];
+                      langs.push({
+                        type: item?.type,
+                        language: item?.language,
+                        rows: rows.length,
+                        sample: rows.slice(0, 3).map(r => (Array.isArray(r) ? r.join(' ') : String(r || ''))),
+                      });
+                    }
+                  }
+                  const wordLines = krcText.split(/\r?\n/).filter(l => /^\[\d+,\d+\].*<\d+,\d+,\d+>/.test(l));
+                  krcInfo = {
+                    ok: true,
+                    wordLineCount: wordLines.length,
+                    wordSample: wordLines.slice(0, 3),
+                    languages: langs,
+                  };
+                }
+              }
+            } catch (e) {
+              krcInfo = { ok: false, error: String(e) };
+            }
+          }
+          return jsonResp({ platform: 'kugou', id: rawId, songMeta, songInfoKeysCount: songInfoKeys.length, krcInfo });
         }
       }
 
