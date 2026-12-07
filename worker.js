@@ -34,11 +34,14 @@ export default {
       const path = url.pathname.replace(/\/+$/, '') || '/';
       const param = key => url.searchParams.get(key) || '';
 
+      const WORKER_VERSION = '1.0.0';
+
       // 健康检查
       if (path === '/' || path === '/ping') {
         return jsonResp({
           ok: true,
           service: 'utaha-bgm-proxy',
+          workerVersion: WORKER_VERSION,
           platforms: ['netease', 'qq', 'kuwo', 'kugou'],
         });
       }
