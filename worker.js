@@ -145,6 +145,19 @@ export default {
           return textResp(await r.text(), r.status);
         }
 
+        if (path === '/netease/chorus') {
+          const id = param('id');
+          const r = await fetch(
+            `https://music.163.com/api/song/chorus?ids=[${encodeURIComponent(id)}]`,
+            { headers }
+          );
+          const d = await r.json().catch(() => ({}));
+          const item = Array.isArray(d?.chorus) ? d.chorus[0] : null;
+          const startSec = item && Number(item.startTime) > 0 ? Math.round(Number(item.startTime) / 1000) : 0;
+          const endSec = item && Number(item.endTime) > 0 ? Math.round(Number(item.endTime) / 1000) : 0;
+          return jsonResp({ code: startSec > 0 ? 0 : -1, startSec, endSec });
+        }
+
         if (path === '/netease/probe') {
           const id = param('id');
           const safeJson = async u => {
@@ -238,7 +251,7 @@ export default {
                 id: s.mid || '',
                 name: s.name || s.title || '',
                 singer: (s.singer || []).map(a => a && a.name).filter(Boolean),
-                cover: pmid ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${pmid}.jpg` : '',
+                cover: pmid ? `https://y.gtimg.cn/music/photo_new/T002R800x800M000${pmid}.jpg` : '',
                 originType,
               };
             })
@@ -255,7 +268,7 @@ export default {
                 id: s.songmid || s.mid || '',
                 name: s.songname || s.name || '',
                 singer: (s.singer || []).map(a => a && a.name).filter(Boolean),
-                cover: s.albummid ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${s.albummid}.jpg` : '',
+                cover: s.albummid ? `https://y.gtimg.cn/music/photo_new/T002R800x800M000${s.albummid}.jpg` : '',
               }))
               .filter(x => x.id);
           }
@@ -481,6 +494,18 @@ export default {
               size320: track?.file?.size_320mp3 || 0,
               cover800Ok,
             },
+            chorusProbe: {
+              trackKeys: Object.keys(track),
+              fileKeys: Object.keys(track?.file || {}),
+              tryBegin: track?.file?.try_begin ?? track?.try_begin ?? null,
+              tryEnd: track?.file?.try_end ?? track?.try_end ?? null,
+              sizeTry: track?.file?.size_try ?? null,
+              chorusField: track?.chorus ?? dInfo?.chorus ?? null,
+              ksong: track?.ksong ?? null,
+              extras: Object.fromEntries(
+                Object.entries(track).filter(([k]) => /chorus|climax|high|try|seg|clip|start|end|time/i.test(k))
+              ),
+            },
           });
         }
       }
@@ -552,6 +577,47 @@ export default {
             })
             .join('\n');
           return jsonResp({ code: 0, lyric });
+        }
+
+        if (path === '/kuwo/probe') {
+          const rid = param('id');
+          const safeJson = async u => {
+            try {
+              const r = await fetch(u, { headers });
+              return { status: r.status, data: await r.json().catch(() => null) };
+            } catch (e) {
+              return { status: 0, error: String(e) };
+            }
+          };
+          const [lrcR, infoR] = await Promise.all([
+            safeJson(`https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${encodeURIComponent(rid)}&httpsStatus=1&reqId=1`),
+            safeJson(`https://www.kuwo.cn/api/www/music/musicInfo?mid=${encodeURIComponent(rid)}&httpsStatus=1`),
+          ]);
+          const lrclist = lrcR.data?.data?.lrclist || [];
+          const sInfo = lrcR.data?.data?.songinfo || {};
+          const mInfo = infoR.data?.data || {};
+          return jsonResp({
+            platform: 'kuwo',
+            id: rid,
+            lyrics: {
+              lineCount: lrclist.length,
+              sample: lrclist.slice(0, 4),
+              lrcDataKeys: Object.keys(lrcR.data?.data || {}),
+            },
+            songinfoKeys: Object.keys(sInfo),
+            songinfoMeta: {
+              songName: sInfo.songName || mInfo.name || '',
+              artist: sInfo.artist || mInfo.artist || '',
+              album: sInfo.album || mInfo.album || '',
+              duration: sInfo.duration || mInfo.duration || 0,
+              pic: sInfo.pic || mInfo.pic || '',
+              hasLossless: mInfo.hasLossless ?? null,
+              isListenFee: mInfo.isListenFee ?? null,
+              chorusExtras: Object.fromEntries(
+                Object.entries({ ...sInfo, ...mInfo }).filter(([k]) => /chorus|climax|high|try|clip|part|free|vip|fee|bit|lossless|format/i.test(k))
+              ),
+            },
+          });
         }
       }
 
@@ -738,6 +804,7 @@ export default {
           let playUrl = '';
           let lyric = '';
           let cover = '';
+          let isFreePart = false;
           let lastDebug = null;
 
           const fetchTimed = (u, opt, ms = 5000) => {
@@ -787,6 +854,7 @@ export default {
               const u0 = info.play_url || info.play_backup_url || '';
               if (u0) {
                 playUrl = u0;
+                isFreePart = Boolean(Number(info.is_free_part) === 1);
                 break;
               }
             } catch (e) {
@@ -909,6 +977,7 @@ export default {
             tlyric,
             yrc,
             cover,
+            isFreePart,
             ...(playUrl ? {} : { debug: lastDebug }),
           });
         }
@@ -927,6 +996,8 @@ export default {
 
           let songInfoKeys = [];
           let songMeta = {};
+          let songInfoExtras = {};
+          let h5Probe = null;
           try {
             const encId = emix || (albumAudioId && /^\d+$/.test(albumAudioId) ? Number(albumAudioId).toString(36) : '');
             if (encId || hash) {
@@ -955,8 +1026,31 @@ export default {
                 climax: info.climax || info.chorus || null,
                 img: info.img || '',
               };
+              songInfoExtras = Object.fromEntries(
+                Object.entries(info).filter(([k]) => /chorus|climax|high|try|free|part|begin|end|start|offset|clip|bit|size|qual|vip|priv|hash|timelength/i.test(k))
+              );
             }
           } catch (_) {}
+
+          if (krcHash) {
+            try {
+              const rH5 = await fetch(
+                `https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${encodeURIComponent(krcHash)}`,
+                { headers: buildHeaders('https://m.kugou.com') }
+              );
+              const dH5 = await rH5.json().catch(() => ({}));
+              h5Probe = {
+                keys: Object.keys(dH5),
+                extra: dH5.extra || null,
+                privilege: dH5.privilege,
+                status: dH5.status,
+                timeLength: dH5.timeLength,
+                chorusExtras: Object.fromEntries(
+                  Object.entries(dH5).filter(([k]) => /chorus|climax|high|try|free|part|begin|end|start|offset|clip/i.test(k))
+                ),
+              };
+            } catch (_) {}
+          }
 
           let krcInfo = { ok: false };
           if (krcHash) {
@@ -993,9 +1087,11 @@ export default {
                       });
                     }
                   }
+                  const headerTags = krcText.split(/\r?\n/).filter(l => /^\[[a-zA-Z_]+:/.test(l) && !l.startsWith('[language:')).slice(0, 12);
                   const wordLines = krcText.split(/\r?\n/).filter(l => /^\[\d+,\d+\].*<\d+,\d+,\d+>/.test(l));
                   krcInfo = {
                     ok: true,
+                    headerTags,
                     wordLineCount: wordLines.length,
                     wordSample: wordLines.slice(0, 3),
                     languages: langs,
@@ -1006,7 +1102,7 @@ export default {
               krcInfo = { ok: false, error: String(e) };
             }
           }
-          return jsonResp({ platform: 'kugou', id: rawId, songMeta, songInfoKeysCount: songInfoKeys.length, krcInfo });
+          return jsonResp({ platform: 'kugou', id: rawId, songMeta, songInfoKeys, songInfoExtras, h5Probe, krcInfo });
         }
       }
 
