@@ -329,6 +329,7 @@ export default {
           });
 
           // 2) 按期望音质用真实 media_mid 尝试高音质文件，并探活确认不是 404
+          const chorusStart = Number(fileInfo.try_begin) > 0 ? Math.round(Number(fileInfo.try_begin) / 1000) : 0;
           const tryFiles = [];
           if (quality === 'flac' && (!fileInfo.size_flac || fileInfo.size_flac > 0)) {
             tryFiles.push(`F000${mediaMid}.flac`);
@@ -352,7 +353,7 @@ export default {
             if (info && info.purl) {
               const rawAudioUrl = pickSip(vData) + info.purl;
               if (await probeAudioOk(rawAudioUrl)) {
-                return jsonResp(wrapStream(rawAudioUrl));
+                return jsonResp({ ...wrapStream(rawAudioUrl), chorusStart });
               }
             }
           }
@@ -361,7 +362,7 @@ export default {
           const defData = initData?.req_default?.data;
           const defInfo = defData?.midurlinfo?.[0];
           if (defInfo && defInfo.purl) {
-            return jsonResp(wrapStream(pickSip(defData) + defInfo.purl));
+            return jsonResp({ ...wrapStream(pickSip(defData) + defInfo.purl), chorusStart });
           }
           return jsonResp({ code: -1, url: '' });
         }
@@ -805,6 +806,7 @@ export default {
           let lyric = '';
           let cover = '';
           let isFreePart = false;
+          let chorusStart = 0;
           let lastDebug = null;
 
           const fetchTimed = (u, opt, ms = 5000) => {
@@ -854,7 +856,7 @@ export default {
               const u0 = info.play_url || info.play_backup_url || '';
               if (u0) {
                 playUrl = u0;
-                isFreePart = Boolean(Number(info.is_free_part) === 1);
+                isFreePart = Boolean(Number(info.is_free_part) === 1 && Number(info.timelength) > 0 && Number(info.timelength) <= 65000);
                 break;
               }
             } catch (e) {
@@ -862,18 +864,22 @@ export default {
             }
           }
 
-          // 2) 兜底：酷狗 H5 getSongInfo（免费曲可用，5秒超时）
-          if (!playUrl && (fallbackHash || primaryHash)) {
+          // 2) 酷狗 H5 getSongInfo（既可兜底直链，又能提取 climax_info 副歌高潮起止点）
+          if (fallbackHash || primaryHash) {
             try {
               const r2 = await fetchTimed(
                 `https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${encodeURIComponent(fallbackHash || primaryHash)}`,
                 { headers: buildHeaders('https://m.kugou.com') },
-                5000
+                3500
               );
               const d2 = await r2.json().catch(() => ({}));
-              const u2 = d2?.url || d2?.backup_url?.[0] || '';
-              if (u2) playUrl = u2;
+              if (!playUrl) {
+                const u2 = d2?.url || d2?.backup_url?.[0] || '';
+                if (u2) playUrl = u2;
+              }
               if (!cover && d2?.imgUrl) cover = toHttps(String(d2.imgUrl).replace('{size}', '400'));
+              const cs = Number(d2?.climax_info?.start_time || 0);
+              if (cs > 0) chorusStart = Math.round(cs / 1000);
             } catch (_) {}
           }
 
@@ -978,6 +984,7 @@ export default {
             yrc,
             cover,
             isFreePart,
+            chorusStart,
             ...(playUrl ? {} : { debug: lastDebug }),
           });
         }
